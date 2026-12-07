@@ -14,14 +14,15 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use data::Prices;
-use quantum::WindowStats;
+use quantum::{Weighting, WindowStats};
 
 const USAGE: &str = "usage:
   quantum_stress demo
   quantum_stress synth <out.csv> [n_stocks]
   quantum_stress calibrate [--seeds 200] [--target-fa 2.0]
   quantum_stress run <prices.csv> [--window max(60,2N)] [--lookback 250] [--z 2.0] [--out signals.csv]
-                     [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--events events.csv]";
+                     [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--events events.csv]
+                     [--ewma-halflife H] [--downside]";
 
 const DEMO_STOCKS: usize = 30;
 const DEMO_SEED: u64 = 42;
@@ -30,6 +31,7 @@ struct Config {
     window: usize,
     lookback: usize,
     z: f64,
+    weighting: Weighting,
 }
 
 impl Default for Config {
@@ -38,6 +40,7 @@ impl Default for Config {
             window: 60,
             lookback: 250,
             z: 2.0,
+            weighting: Weighting::default(),
         }
     }
 }
@@ -94,7 +97,8 @@ impl Rule {
 /// One output row: everything known at the close of the window's last day.
 struct Signal {
     date: String,
-    stats: WindowStats,
+    /// `None` only with `--downside`, when the window has too few down days.
+    stats: Option<WindowStats>,
     index_vol: f64,
     avg_stock_vol: f64,
     z: ZScores,
@@ -114,12 +118,15 @@ fn detect(prices: &Prices, cfg: Config) -> Result<Vec<Signal>, Box<dyn Error>> {
     }
 
     let windows: Vec<&[Vec<f64>]> = returns.windows(cfg.window).collect();
-    let stats: Vec<WindowStats> = windows.iter().map(|w| quantum::window_stats(w)).collect();
+    let stats: Vec<Option<WindowStats>> = windows
+        .iter()
+        .map(|w| quantum::window_stats(w, cfg.weighting))
+        .collect();
     let index_vol: Vec<f64> = windows.iter().map(|w| quantum::index_vol(w)).collect();
     let stock_vol: Vec<f64> = windows.iter().map(|w| quantum::avg_stock_vol(w)).collect();
 
-    let entropy: Vec<f64> = stats.iter().map(|s| s.entropy).collect();
-    let entropy_z = quantum::trailing_z(&entropy, cfg.lookback);
+    let entropy: Vec<Option<f64>> = stats.iter().map(|s| s.map(|s| s.entropy)).collect();
+    let entropy_z = quantum::trailing_z_present(&entropy, cfg.lookback);
     let index_vol_z = quantum::trailing_z(&index_vol, cfg.lookback);
     let stock_vol_z = quantum::trailing_z(&stock_vol, cfg.lookback);
 
@@ -178,15 +185,21 @@ fn write_signals(path: &Path, signals: &[Signal]) -> Result<(), Box<dyn Error>> 
         } else {
             s.date.clone()
         };
+        let spectral = match &s.stats {
+            Some(w) => format!(
+                "{:.6},{},{:.6},{},{:.6},{:.6}",
+                w.entropy,
+                opt(s.z.entropy),
+                w.market_mode_share,
+                w.n_signal_eigs,
+                w.mp_upper,
+                w.absorption_ratio
+            ),
+            None => ",,,,,".to_owned(),
+        };
         writeln!(
             out,
-            "{date},{:.6},{},{:.6},{},{:.6},{:.6},{:.6},{},{:.6},{},{}",
-            s.stats.entropy,
-            opt(s.z.entropy),
-            s.stats.market_mode_share,
-            s.stats.n_signal_eigs,
-            s.stats.mp_upper,
-            s.stats.absorption_ratio,
+            "{date},{spectral},{:.6},{},{:.6},{},{}",
             s.index_vol,
             opt(s.z.index_vol),
             s.avg_stock_vol,
@@ -247,8 +260,8 @@ fn print_phase_table(signals: &[Signal], cfg: Config) {
         println!(
             "{name:<15} {:>11} {:>8.3} {:>12.3} {:>9.1}% {:>13.1}%",
             format!("{}-{}", days.start(), days.end()),
-            avg(|s| s.stats.entropy),
-            avg(|s| s.stats.market_mode_share),
+            avg(|s| s.stats.map_or(f64::NAN, |w| w.entropy)),
+            avg(|s| s.stats.map_or(f64::NAN, |w| w.market_mode_share)),
             avg(|s| s.index_vol) * 100.0,
             avg(|s| s.avg_stock_vol) * 100.0,
         );
@@ -343,6 +356,7 @@ struct RunArgs<'a> {
     from: Option<&'a str>,
     to: Option<&'a str>,
     events: Option<&'a str>,
+    weighting: Weighting,
 }
 
 /// At least 60 days, and at least two per stock so the correlation matrix is
@@ -379,9 +393,23 @@ fn parse_run(args: &[String]) -> Result<RunArgs<'_>, Box<dyn Error>> {
         from: None,
         to: None,
         events: None,
+        weighting: Weighting::default(),
     };
-    for (flag, value) in flag_pairs(flags)? {
+    let mut rest = flags;
+    while let Some((flag, tail)) = rest.split_first() {
+        // The only option without a value.
+        if flag == "--downside" {
+            run.weighting.downside = true;
+            rest = tail;
+            continue;
+        }
+        let (value, tail) = tail
+            .split_first()
+            .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
+        rest = tail;
+        let (flag, value) = (flag.as_str(), value.as_str());
         match flag {
+            "--ewma-halflife" => run.weighting.halflife = Some(parse_value(flag, value)?),
             "--window" => run.window = Some(parse_value(flag, value)?),
             "--lookback" => run.lookback = parse_value(flag, value)?,
             "--z" => run.z = parse_value(flag, value)?,
@@ -394,6 +422,13 @@ fn parse_run(args: &[String]) -> Result<RunArgs<'_>, Box<dyn Error>> {
     }
     if run.window.is_some_and(|w| w < 2) || run.lookback < 2 {
         return Err("--window and --lookback must be at least 2".into());
+    }
+    if run
+        .weighting
+        .halflife
+        .is_some_and(|h| !(h.is_finite() && h > 0.0))
+    {
+        return Err("--ewma-halflife must be a positive number".into());
     }
     if !(run.z.is_finite() && run.z > 0.0) {
         return Err("--z must be a positive number".into());
@@ -435,6 +470,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         window: args.window.unwrap_or_else(|| default_window(n)),
         lookback: args.lookback,
         z: args.z,
+        weighting: args.weighting,
     };
     let origin = match args.window {
         Some(_) => "from --window",
@@ -444,6 +480,15 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         "config: W={} ({origin}), L={}, Z={}",
         cfg.window, cfg.lookback, cfg.z
     );
+    if let Some(h) = cfg.weighting.halflife {
+        println!("correlation: exponential weights, half-life {h} days");
+    }
+    if cfg.weighting.downside {
+        println!(
+            "correlation: down days only (at least {} per window)",
+            quantum::MIN_DOWN_DAYS
+        );
+    }
     if cfg.window <= n {
         eprintln!(
             "warning: window ({}) <= number of stocks ({n}): the correlation matrix is \
@@ -455,6 +500,13 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let signals = detect(&prices, cfg)?;
     write_signals(out, &signals)?;
     println!("z-scores start on {}", signals[cfg.lookback].date);
+    if cfg.weighting.downside {
+        let missing = signals.iter().filter(|s| s.stats.is_none()).count();
+        println!(
+            "{missing} of {} windows have too few down days: no entropy value",
+            signals.len()
+        );
+    }
     for rule in RULES {
         let runs = rule_episodes(&signals, rule);
         let days: usize = runs.iter().map(|r| r.end() - r.start() + 1).sum();

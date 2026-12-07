@@ -90,6 +90,8 @@ Options of `run`:
 | `--out` | `signals.csv` | output file |
 | `--from`, `--to` | none | keep only rows in this range, both inclusive (`YYYY-MM-DD`) |
 | `--events` | none | score alarms against a list of events (see below) |
+| `--ewma-halflife H` | off | weight days in the window by `0.5^(age/H)` in the correlation |
+| `--downside` | off | correlation from down days only (at least 30, else no value) |
 
 `--from` removes data before the detector sees it, so the first
 `window + lookback` days after it are warm-up with no alarms.
@@ -162,8 +164,9 @@ python -m venv .venv
 ```
 
 Yahoo's adjustments are not complete: demergers and some bonus issues show up
-as one-day price drops that never happened to a shareholder. The script lists
-every move above 25% so you can check them. It does not alter them.
+as one-day price drops that never happened to a shareholder. The script corrects
+the two such cases found so far (TMPV and TRENT) and lists every move above 25%
+so you can check the rest. Smaller errors of the same kind would not be listed.
 
 ### Events file
 

@@ -18,6 +18,25 @@ START = "2016-01-01"
 MAX_MISSING = 0.05
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 
+# Corporate actions Yahoo gets wrong, checked against NSE's daily price files:
+# (ticker, first date of the break, factor for all earlier prices, reason).
+CORRECTIONS = [
+    (
+        "TMPV.NS",
+        dt.date(2025, 10, 14),
+        400.0 / 660.75,
+        "demerger of the commercial-vehicle business, not adjusted by Yahoo; NSE's "
+        "special pre-open price was 400 against a previous close of 660.75",
+    ),
+    (
+        "TRENT.NS",
+        dt.date(2026, 1, 1),
+        1 / 1.5,
+        "1:2 bonus (ex-date 2026-06-04) applied by Yahoo only from 2026-01-01; "
+        "NSE shows +0.4% on that day",
+    ),
+]
+
 
 def read_tickers() -> list[str]:
     lines = TICKERS_FILE.read_text(encoding="utf-8").splitlines()
@@ -66,6 +85,32 @@ def trading_days(close: pd.DataFrame) -> pd.DataFrame:
     return close[keep]
 
 
+def apply_corrections(close: pd.DataFrame) -> pd.DataFrame:
+    """Rescale prices before each known break, if the break is still there."""
+    close = close.copy()
+    for ticker, date, factor, reason in CORRECTIONS:
+        if ticker not in close:
+            continue
+        before = close.index < date
+        previous = close.loc[before, ticker].dropna()
+        if previous.empty or date not in close.index:
+            print(f"correction for {ticker} skipped: {date} is not in the data")
+            continue
+        move = close.at[date, ticker] / previous.iloc[-1] - 1
+        # Apply only to the jump described, so a fix by Yahoo is not doubled.
+        if not abs((1 + move) / factor - 1) < 0.05:
+            print(f"correction for {ticker} skipped: move on {date} is {move:+.1%}")
+            continue
+        close.loc[before, ticker] *= factor
+        after = (1 + move) / factor - 1
+        print(f"corrected {ticker}: {reason}")
+        print(
+            f"  prices before {date} multiplied by {factor:.5f}; "
+            f"that day's move {move:+.1%} -> {after:+.1%}"
+        )
+    return close
+
+
 def drop_sparse_tickers(close: pd.DataFrame) -> pd.DataFrame:
     dropped = []
     for ticker in close.columns:
@@ -107,7 +152,7 @@ def report_checks(close: pd.DataFrame) -> None:
 def main() -> None:
     tickers = read_tickers()
     print(f"downloading {len(tickers)} tickers from {START}")
-    close = trading_days(download(tickers))
+    close = apply_corrections(trading_days(download(tickers)))
     close = drop_sparse_tickers(close)
     if close.shape[1] < 2:
         sys.exit("error: fewer than 2 tickers left")
