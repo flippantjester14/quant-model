@@ -90,6 +90,8 @@ Options of `run`:
 | `--out` | `signals.csv` | output file |
 | `--from`, `--to` | none | keep only rows in this range, both inclusive (`YYYY-MM-DD`) |
 | `--events` | none | score alarms against a list of events (see below) |
+| `--ewma-halflife H` | off | weight days in the window by `0.5^(age/H)` in the correlation |
+| `--downside` | off | correlation from down days only (at least 30, else no value) |
 
 `--from` removes data before the detector sees it, so the first
 `window + lookback` days after it are warm-up with no alarms.
@@ -142,6 +144,29 @@ date,RELIANCE,TCS,HDFCBANK,INFY
 - A stock listed partway through the period causes every earlier row to be
   skipped. Drop that ticker or shorten the period.
 - Using today's constituents for past years introduces survivorship bias.
+
+### Fetch script
+
+`scripts/fetch_nifty50.py` does the steps above with Yahoo Finance data for the
+tickers in `scripts/nifty50_tickers.txt` (NSE's list on 2026-12-07). It is a
+separate Python script and does use the network; the Rust tool does not.
+
+```powershell
+python -m venv .venv
+```
+
+```powershell
+.venv/Scripts/python -m pip install -r scripts/requirements.txt
+```
+
+```powershell
+.venv/Scripts/python scripts/fetch_nifty50.py
+```
+
+Yahoo's adjustments are not complete: demergers and some bonus issues show up
+as one-day price drops that never happened to a shareholder. The script corrects
+the two such cases found so far (TMPV and TRENT) and lists every move above 25%
+so you can check the rest. Smaller errors of the same kind would not be listed.
 
 ### Events file
 
@@ -235,9 +260,15 @@ What it shows, **on this synthetic market**:
   removes any false alarms (6.13 against 6.17 at `Z = 2`), so it is no better
   than entropy alone, and it is later in 22 markets.
 
+## Results on real data
+
+On Nifty 50 constituents with six dated events, no configuration showed
+reliable early warning, and the v0.3 changes (`--ewma-halflife 30 --downside`)
+did not improve on the plain version. See [RESULTS.md](RESULTS.md).
+
 ## Limitations
 
-- **Synthetic validation only.** The synthetic crisis is built from the very
+- **Synthetic success does not carry over.** The synthetic crisis is built from the very
   effect the detector measures. It shows the code works, not that real markets
   behave this way.
 - **Thresholds are not tuned for real data.** `W`, `L` and `Z` are plain

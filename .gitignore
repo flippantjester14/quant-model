@@ -1,3 +1,8 @@
 /target
-/data
+/data/*
+!/data/events.csv
 /signals.csv
+/.venv
+__pycache__/
+!/data/sp_events.csv
+!/data/sp_fetch_log.txt

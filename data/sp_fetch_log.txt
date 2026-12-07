@@ -1,0 +1,21 @@
+downloading 9 ETFs from 2003-01-01
+missing prices per ticker: XLB 0, XLE 0, XLF 0, XLI 0, XLK 0, XLP 0, XLU 0, XLV 0, XLY 0
+dropped 0 rows with a missing price
+check: 2 gaps of more than 4 calendar days between rows
+  2006-12-29 -> 2007-01-03 (5 days)
+  2012-10-26 -> 2012-10-31 (5 days)
+check: 10 one-day moves beyond 15% (not altered)
+  2008-10-13 XLE +16.5%
+  2008-10-28 XLE +15.2%
+  2008-10-28 XLF +15.7%
+  2008-11-24 XLF +15.2%
+  2008-12-01 XLF -16.7%
+  2009-01-20 XLF -16.5%
+  2009-03-23 XLF +16.5%
+  2009-04-09 XLF +15.5%
+  2020-03-09 XLE -20.1%
+  2020-03-24 XLE +16.0%
+check: 0 days where most prices did not change
+wrote data\sp_sectors.csv: N=9, 2003-01-02 to 2026-12-04, 6020 rows
+sha256 d44791efcc01add66515213dad617ce7f733d25888e63bc6171048531a0964e9
+wrote data\sp_events.csv
