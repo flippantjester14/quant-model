@@ -1,7 +1,9 @@
 //! `quantum_stress`: a quantum-inspired market stress detector. A research
 //! tool, not a trading system.
 
+mod calibrate;
 mod data;
+mod events;
 mod quantum;
 mod synthetic;
 
@@ -17,12 +19,12 @@ use quantum::WindowStats;
 const USAGE: &str = "usage:
   quantum_stress demo
   quantum_stress synth <out.csv> [n_stocks]
-  quantum_stress run <prices.csv> [--window 60] [--lookback 250] [--z 2.0] [--out signals.csv]";
+  quantum_stress calibrate [--seeds 200] [--target-fa 2.0]
+  quantum_stress run <prices.csv> [--window max(60,2N)] [--lookback 250] [--z 2.0] [--out signals.csv]
+                     [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--events events.csv]";
 
 const DEMO_STOCKS: usize = 30;
 const DEMO_SEED: u64 = 42;
-const RULES: [&str; 3] = ["entropy_alarm", "index_vol_alarm", "stock_vol_alarm"];
-
 #[derive(Clone, Copy)]
 struct Config {
     window: usize,
@@ -40,17 +42,64 @@ impl Default for Config {
     }
 }
 
+/// Trailing z-scores of one day. `None` until `lookback` values exist.
+#[derive(Clone, Copy)]
+struct ZScores {
+    entropy: Option<f64>,
+    index_vol: Option<f64>,
+    stock_vol: Option<f64>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Rule {
+    Entropy,
+    IndexVol,
+    StockVol,
+    /// Entropy and index volatility must agree.
+    Combined,
+}
+
+/// In declaration order, so `rule as usize` indexes `Signal::alarms`.
+const RULES: [Rule; 4] = [
+    Rule::Entropy,
+    Rule::IndexVol,
+    Rule::StockVol,
+    Rule::Combined,
+];
+
+impl Rule {
+    /// Name used in reports and as the output CSV column.
+    fn name(self) -> &'static str {
+        match self {
+            Rule::Entropy => "entropy_alarm",
+            Rule::IndexVol => "index_vol_alarm",
+            Rule::StockVol => "stock_vol_alarm",
+            Rule::Combined => "combined_alarm",
+        }
+    }
+
+    /// Whether the rule is in alarm at threshold `t`.
+    fn fires(self, z: &ZScores, t: f64) -> bool {
+        let entropy_low = z.entropy.is_some_and(|v| v < -t);
+        let index_above = |t: f64| z.index_vol.is_some_and(|v| v > t);
+        match self {
+            Rule::Entropy => entropy_low,
+            Rule::IndexVol => index_above(t),
+            Rule::StockVol => z.stock_vol.is_some_and(|v| v > t),
+            Rule::Combined => entropy_low && index_above(t / 2.0),
+        }
+    }
+}
+
 /// One output row: everything known at the close of the window's last day.
 struct Signal {
     date: String,
     stats: WindowStats,
-    entropy_z: Option<f64>,
     index_vol: f64,
-    index_vol_z: Option<f64>,
     avg_stock_vol: f64,
-    avg_stock_vol_z: Option<f64>,
+    z: ZScores,
     /// In the order of [`RULES`].
-    alarms: [bool; 3],
+    alarms: [bool; 4],
 }
 
 fn detect(prices: &Prices, cfg: Config) -> Result<Vec<Signal>, Box<dyn Error>> {
@@ -77,35 +126,40 @@ fn detect(prices: &Prices, cfg: Config) -> Result<Vec<Signal>, Box<dyn Error>> {
     Ok(stats
         .into_iter()
         .enumerate()
-        .map(|(i, stats)| Signal {
-            // Window `i` ends on return `i + window - 1`, which is price day
-            // `i + window`.
-            date: prices.dates[i + cfg.window].clone(),
-            stats,
-            entropy_z: entropy_z[i],
-            index_vol: index_vol[i],
-            index_vol_z: index_vol_z[i],
-            avg_stock_vol: stock_vol[i],
-            avg_stock_vol_z: stock_vol_z[i],
-            alarms: [
-                entropy_z[i].is_some_and(|z| z < -cfg.z),
-                index_vol_z[i].is_some_and(|z| z > cfg.z),
-                stock_vol_z[i].is_some_and(|z| z > cfg.z),
-            ],
+        .map(|(i, stats)| {
+            let z = ZScores {
+                entropy: entropy_z[i],
+                index_vol: index_vol_z[i],
+                stock_vol: stock_vol_z[i],
+            };
+            Signal {
+                // Window `i` ends on return `i + window - 1`, which is price
+                // day `i + window`.
+                date: prices.dates[i + cfg.window].clone(),
+                stats,
+                index_vol: index_vol[i],
+                avg_stock_vol: stock_vol[i],
+                z,
+                alarms: RULES.map(|rule| rule.fires(&z, cfg.z)),
+            }
         })
         .collect())
 }
 
-/// Runs of consecutive alarm days for one rule, as index ranges into `signals`.
-fn episodes(signals: &[Signal], rule: usize) -> Vec<RangeInclusive<usize>> {
+/// Runs of consecutive alarm days, as ranges of positions in `alarms`.
+fn episodes(alarms: impl IntoIterator<Item = bool>) -> Vec<RangeInclusive<usize>> {
     let mut found: Vec<RangeInclusive<usize>> = Vec::new();
-    for (i, _) in signals.iter().enumerate().filter(|(_, s)| s.alarms[rule]) {
+    for (i, _) in alarms.into_iter().enumerate().filter(|(_, on)| *on) {
         match found.last_mut() {
             Some(run) if *run.end() + 1 == i => *run = *run.start()..=i,
             _ => found.push(i..=i),
         }
     }
     found
+}
+
+fn rule_episodes(signals: &[Signal], rule: Rule) -> Vec<RangeInclusive<usize>> {
+    episodes(signals.iter().map(|s| s.alarms[rule as usize]))
 }
 
 fn write_signals(path: &Path, signals: &[Signal]) -> Result<(), Box<dyn Error>> {
@@ -115,7 +169,7 @@ fn write_signals(path: &Path, signals: &[Signal]) -> Result<(), Box<dyn Error>> 
         out,
         "date,entropy,entropy_z,market_mode_share,n_signal_eigs,mp_upper,absorption_ratio,\
          index_vol,index_vol_z,avg_stock_vol,avg_stock_vol_z,{}",
-        RULES.join(",")
+        RULES.map(Rule::name).join(",")
     )?;
     for s in signals {
         // Dates come from user input, so quote them if they need it.
@@ -126,20 +180,18 @@ fn write_signals(path: &Path, signals: &[Signal]) -> Result<(), Box<dyn Error>> 
         };
         writeln!(
             out,
-            "{date},{:.6},{},{:.6},{},{:.6},{:.6},{:.6},{},{:.6},{},{},{},{}",
+            "{date},{:.6},{},{:.6},{},{:.6},{:.6},{:.6},{},{:.6},{},{}",
             s.stats.entropy,
-            opt(s.entropy_z),
+            opt(s.z.entropy),
             s.stats.market_mode_share,
             s.stats.n_signal_eigs,
             s.stats.mp_upper,
             s.stats.absorption_ratio,
             s.index_vol,
-            opt(s.index_vol_z),
+            opt(s.z.index_vol),
             s.avg_stock_vol,
-            opt(s.avg_stock_vol_z),
-            s.alarms[0],
-            s.alarms[1],
-            s.alarms[2],
+            opt(s.z.stock_vol),
+            s.alarms.map(|a| a.to_string()).join(","),
         )?;
     }
     out.flush()?;
@@ -219,10 +271,11 @@ fn print_alarm_report(signals: &[Signal], cfg: Config) {
         "rule", "first >= 1000", "vs crash start", "false-alarm episodes"
     );
     let mut notes = Vec::new();
-    for (rule, name) in RULES.iter().enumerate() {
-        let runs = episodes(signals, rule);
+    for rule in RULES {
+        let name = rule.name();
+        let runs = rule_episodes(signals, rule);
         let false_alarms = runs.iter().filter(|r| *r.start() < herding).count();
-        let first = (herding..signals.len()).find(|&i| signals[i].alarms[rule]);
+        let first = (herding..signals.len()).find(|&i| signals[i].alarms[rule as usize]);
         let (first_text, lead_text) = match first {
             Some(i) => (
                 format!("day {}", day(i)),
@@ -248,8 +301,8 @@ fn print_alarm_report(signals: &[Signal], cfg: Config) {
         println!("{note}");
     }
 
-    let first = |rule: usize| (herding..signals.len()).find(|&i| signals[i].alarms[rule]);
-    let verdict = match (first(0), first(2)) {
+    let first = |rule: Rule| (herding..signals.len()).find(|&i| signals[i].alarms[rule as usize]);
+    let verdict = match (first(Rule::Entropy), first(Rule::StockVol)) {
         (Some(e), Some(v)) if e < v => format!("fired {} days BEFORE", v - e),
         (Some(e), Some(v)) if e > v => format!("fired {} days AFTER", e - v),
         (Some(_), Some(_)) => "fired the same day as".into(),
@@ -279,46 +332,117 @@ fn synth(args: &[String]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn parse_run(args: &[String]) -> Result<(&str, Config, &str), Box<dyn Error>> {
+/// Options of the `run` command.
+struct RunArgs<'a> {
+    input: &'a str,
+    out: &'a str,
+    /// `None` means [`default_window`].
+    window: Option<usize>,
+    lookback: usize,
+    z: f64,
+    from: Option<&'a str>,
+    to: Option<&'a str>,
+    events: Option<&'a str>,
+}
+
+/// At least 60 days, and at least two per stock so the correlation matrix is
+/// full rank.
+fn default_window(n_stocks: usize) -> usize {
+    Config::default().window.max(2 * n_stocks)
+}
+
+/// Split `--flag value` pairs.
+fn flag_pairs(args: &[String]) -> Result<Vec<(&str, &str)>, Box<dyn Error>> {
+    args.chunks(2)
+        .map(|pair| match pair {
+            [flag, value] => Ok((flag.as_str(), value.as_str())),
+            _ => Err(format!("{} needs a value\n{USAGE}", pair[0]).into()),
+        })
+        .collect()
+}
+
+fn parse_value<T: std::str::FromStr>(flag: &str, value: &str) -> Result<T, String> {
+    value
+        .parse()
+        .map_err(|_| format!("invalid value for {flag}: '{value}'"))
+}
+
+fn parse_run(args: &[String]) -> Result<RunArgs<'_>, Box<dyn Error>> {
     let (input, flags) = args.split_first().ok_or(USAGE)?;
-    let mut cfg = Config::default();
-    let mut out = "signals.csv";
-    let mut flags = flags.iter();
-    while let Some(flag) = flags.next() {
-        let value = flags
-            .next()
-            .ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))?;
-        let bad = || format!("invalid value for {flag}: '{value}'");
-        match flag.as_str() {
-            "--window" => cfg.window = value.parse().map_err(|_| bad())?,
-            "--lookback" => cfg.lookback = value.parse().map_err(|_| bad())?,
-            "--z" => cfg.z = value.parse().map_err(|_| bad())?,
-            "--out" => out = value,
+    let defaults = Config::default();
+    let mut run = RunArgs {
+        input,
+        out: "signals.csv",
+        window: None,
+        lookback: defaults.lookback,
+        z: defaults.z,
+        from: None,
+        to: None,
+        events: None,
+    };
+    for (flag, value) in flag_pairs(flags)? {
+        match flag {
+            "--window" => run.window = Some(parse_value(flag, value)?),
+            "--lookback" => run.lookback = parse_value(flag, value)?,
+            "--z" => run.z = parse_value(flag, value)?,
+            "--out" => run.out = value,
+            "--from" => run.from = Some(value),
+            "--to" => run.to = Some(value),
+            "--events" => run.events = Some(value),
             _ => return Err(format!("unknown option {flag}\n{USAGE}").into()),
         }
     }
-    if cfg.window < 2 || cfg.lookback < 2 {
+    if run.window.is_some_and(|w| w < 2) || run.lookback < 2 {
         return Err("--window and --lookback must be at least 2".into());
     }
-    if !(cfg.z.is_finite() && cfg.z > 0.0) {
+    if !(run.z.is_finite() && run.z > 0.0) {
         return Err("--z must be a positive number".into());
     }
-    Ok((input, cfg, out))
+    Ok(run)
 }
 
 fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
-    let (input, cfg, out) = parse_run(args)?;
-    let (input, out) = (Path::new(input), Path::new(out));
-    if out.exists() && std::fs::canonicalize(out)? == std::fs::canonicalize(input)? {
-        return Err("--out would overwrite the input file".into());
+    let args = parse_run(args)?;
+    let (input, out) = (Path::new(args.input), Path::new(args.out));
+    if let Ok(target) = std::fs::canonicalize(out) {
+        let clashes = [Some(args.input), args.events]
+            .into_iter()
+            .flatten()
+            .any(|p| std::fs::canonicalize(p).is_ok_and(|p| p == target));
+        if clashes {
+            return Err("--out would overwrite an input file".into());
+        }
     }
+    // Read the events first, so a bad file fails before any work is done.
+    let events = args
+        .events
+        .map(|path| events::load(Path::new(path)))
+        .transpose()?;
 
-    let prices = data::load_prices(input)?;
+    let mut prices = data::load_prices(input)?;
     let n = prices.tickers.len();
     println!(
         "loaded {} rows, {n} tickers ({} rows skipped)",
         prices.rows.len(),
         prices.skipped
+    );
+    if args.from.is_some() || args.to.is_some() {
+        data::filter_dates(&mut prices, args.from, args.to)?;
+        println!("kept {} rows after --from/--to", prices.rows.len());
+    }
+
+    let cfg = Config {
+        window: args.window.unwrap_or_else(|| default_window(n)),
+        lookback: args.lookback,
+        z: args.z,
+    };
+    let origin = match args.window {
+        Some(_) => "from --window",
+        None => "default max(60, 2N)",
+    };
+    println!(
+        "config: W={} ({origin}), L={}, Z={}",
+        cfg.window, cfg.lookback, cfg.z
     );
     if cfg.window <= n {
         eprintln!(
@@ -330,14 +454,15 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
 
     let signals = detect(&prices, cfg)?;
     write_signals(out, &signals)?;
-    println!(
-        "config: W={}, L={}, Z={}; z-scores start on {}",
-        cfg.window, cfg.lookback, cfg.z, signals[cfg.lookback].date
-    );
-    for (rule, name) in RULES.iter().enumerate() {
-        let runs = episodes(&signals, rule);
+    println!("z-scores start on {}", signals[cfg.lookback].date);
+    for rule in RULES {
+        let runs = rule_episodes(&signals, rule);
         let days: usize = runs.iter().map(|r| r.end() - r.start() + 1).sum();
-        println!("\n{name}: {days} alarm days, {} episodes", runs.len());
+        println!(
+            "\n{}: {days} alarm days, {} episodes",
+            rule.name(),
+            runs.len()
+        );
         let starts: Vec<&str> = runs
             .iter()
             .take(12)
@@ -346,6 +471,9 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
         if !starts.is_empty() {
             println!("  first episode starts: {}", starts.join(", "));
         }
+    }
+    if let Some(events) = events {
+        events::report(&events, &signals[cfg.lookback..])?;
     }
     println!("\nwrote {}", out.display());
     Ok(())
@@ -356,6 +484,7 @@ fn main() -> ExitCode {
     let result = match args.split_first() {
         Some((cmd, [])) if cmd == "demo" => demo(),
         Some((cmd, rest)) if cmd == "synth" => synth(rest),
+        Some((cmd, rest)) if cmd == "calibrate" => calibrate::command(rest),
         Some((cmd, rest)) if cmd == "run" => run(rest),
         _ => Err(USAGE.into()),
     };

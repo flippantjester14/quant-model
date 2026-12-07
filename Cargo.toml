@@ -1,6 +1,6 @@
 [package]
 name = "quantum_stress"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
@@ -8,3 +8,7 @@ csv = "1"
 nalgebra = "0.35.0"
 rand = "0.9"
 rand_distr = "0.5"
+
+# The calibration tests run thousands of eigendecompositions.
+[profile.test]
+opt-level = 2
