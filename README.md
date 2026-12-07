@@ -260,9 +260,15 @@ What it shows, **on this synthetic market**:
   removes any false alarms (6.13 against 6.17 at `Z = 2`), so it is no better
   than entropy alone, and it is later in 22 markets.
 
+## Results on real data
+
+On Nifty 50 constituents with six dated events, no configuration showed
+reliable early warning, and the v0.3 changes (`--ewma-halflife 30 --downside`)
+did not improve on the plain version. See [RESULTS.md](RESULTS.md).
+
 ## Limitations
 
-- **Synthetic validation only.** The synthetic crisis is built from the very
+- **Synthetic success does not carry over.** The synthetic crisis is built from the very
   effect the detector measures. It shows the code works, not that real markets
   behave this way.
 - **Thresholds are not tuned for real data.** `W`, `L` and `Z` are plain
