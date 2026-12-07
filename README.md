@@ -143,6 +143,28 @@ date,RELIANCE,TCS,HDFCBANK,INFY
   skipped. Drop that ticker or shorten the period.
 - Using today's constituents for past years introduces survivorship bias.
 
+### Fetch script
+
+`scripts/fetch_nifty50.py` does the steps above with Yahoo Finance data for the
+tickers in `scripts/nifty50_tickers.txt` (NSE's list on 2026-12-07). It is a
+separate Python script and does use the network; the Rust tool does not.
+
+```powershell
+python -m venv .venv
+```
+
+```powershell
+.venv/Scripts/python -m pip install -r scripts/requirements.txt
+```
+
+```powershell
+.venv/Scripts/python scripts/fetch_nifty50.py
+```
+
+Yahoo's adjustments are not complete: demergers and some bonus issues show up
+as one-day price drops that never happened to a shareholder. The script lists
+every move above 25% so you can check them. It does not alter them.
+
 ### Events file
 
 Save as `events.csv`:
