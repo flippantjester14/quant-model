@@ -134,8 +134,8 @@ alarmed before the 2025 low. **B did not improve on A.**
 
 ## 7. S&P 500 sector test
 
-*Results pending.* Pre-registered in `PREREGISTRATION_SP500.md`, committed
-before the data was fetched.
+Pre-registered in `PREREGISTRATION_SP500.md`, committed before the data was
+fetched, and run once. Full output in `RESULTS.md`.
 
 - **Universe:** the nine original Select Sector SPDR ETFs (XLB, XLE, XLF, XLI,
   XLK, XLP, XLU, XLV, XLY), adjusted daily closes from 2003-01-01. N = 9, so not
@@ -149,3 +149,29 @@ before the data was fetched.
   the number of peak hits its chance rate predicts, with the binomial
   probability reported.
 - **One run.** Nothing changes after seeing output.
+
+**Result: the success criterion was not met. Entropy gave no early warning
+before any of the six peaks.**
+
+| Rule | Peaks with a new alarm | Expected by chance | P(at least that many) | False-alarm episodes |
+|---|---|---|---|---|
+| entropy | 0 of 6 | 0.71 | 1.000 | 8 |
+| index vol | 1 of 6 (2008) | 1.03 | 0.678 | 11 |
+| avg stock vol | 1 of 6 (2008) | 1.23 | 0.748 | 19 |
+
+| Condition | Entropy | Index vol | Met? |
+|---|---|---|---|
+| (a) more peaks with a new alarm | 0 | 1 | no |
+| (b) no more false-alarm episodes | 8 | 11 | yes |
+| (c) peak hits above chance | 0 | expected 0.71 | no |
+
+Before the lows, the picture repeats Nifty's: entropy alarmed while falls were
+under way (2011 low: 8 August 2011, the same day as both baselines; 2020 low: 27
+February 2020, eight days after the peak and four days before the baselines;
+2025 low: 4 April 2025, three weeks after the baselines). Nothing alarmed
+before the 2018 peak or low. The only pre-peak alarm by any rule, index vol and
+avg stock vol in August 2007, is about what chance predicts.
+
+The S&P test supports the Nifty finding: on this evidence entropy is a
+coincident stress gauge with somewhat fewer false alarms than index vol, not a
+leading indicator.
